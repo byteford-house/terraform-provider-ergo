@@ -4,7 +4,9 @@
 # Starts ghcr.io/ergochat/ergo (v2.19.3, the minimum version the provider
 # supports) with testdata/ircd.yaml, which enables the HTTP API with one bearer
 # token. The token is random per run: it is written into a temporary copy of the
-# config and never printed. The API port is published on 127.0.0.1 only. Runs
+# config and never printed. The API port and the TLS IRC port (6697, the
+# self-signed certificate the image generates on first start) are published on
+# 127.0.0.1 only. Runs
 # `go test` with TF_ACC=1 and removes the container on every exit path. It never
 # talks to any other Ergo server.
 set -euo pipefail
@@ -41,16 +43,19 @@ chmod 644 "$CONF" # the container's user is not this one
 
 docker run -d --name "$NAME" \
 	-p 127.0.0.1::8089 \
+	-p 127.0.0.1::6697 \
 	-v "$CONF:/ircd/ircd.yaml:ro" \
 	"$IMAGE" >/dev/null
 
 PORT="$(docker port "$NAME" 8089/tcp | head -n1 | sed 's/.*://')"
+IRC_PORT="$(docker port "$NAME" 6697/tcp | head -n1 | sed 's/.*://')"
 ENDPOINT="http://127.0.0.1:${PORT}"
-echo "testacc: $IMAGE as $NAME on $ENDPOINT"
+echo "testacc: $IMAGE as $NAME on $ENDPOINT, IRC (TLS) on 127.0.0.1:${IRC_PORT}"
 
 ready=""
 for _ in $(seq 1 60); do
-	if curl -fsS -X POST -H "Authorization: Bearer $TOKEN" -d '{}' "$ENDPOINT/v1/status" >/dev/null 2>&1; then
+	if curl -fsS -X POST -H "Authorization: Bearer $TOKEN" -d '{}' "$ENDPOINT/v1/status" >/dev/null 2>&1 &&
+		(exec 3<>"/dev/tcp/127.0.0.1/${IRC_PORT}") 2>/dev/null; then
 		ready=1
 		break
 	fi
@@ -66,6 +71,7 @@ fi
 
 export TF_ACC=1
 export ERGO_ENDPOINT="$ENDPOINT"
+export ERGO_IRC_ADDRESS="127.0.0.1:${IRC_PORT}"
 export ERGO_API_TOKEN="$TOKEN"
 
 # On failure show the server log, with the throwaway token removed.

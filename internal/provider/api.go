@@ -29,6 +29,7 @@ const (
 	routeSaget          = "/v1/ns/saget"
 	routeSaset          = "/v1/ns/saset"
 	routeAccountDetails = "/v1/account_details"
+	routeList           = "/v1/list"
 )
 
 // Error codes of the API that the provider acts on.
@@ -86,6 +87,10 @@ type apiClient struct {
 	base  string
 	token string
 	hc    *http.Client
+
+	// irc is how to reach the IRC side of the server, for the resources that
+	// talk IRC (ergo_channel); nil when the provider has no irc_address.
+	irc *ircConfig
 }
 
 func newAPIClient(hc *http.Client, base, token string) *apiClient {
@@ -107,6 +112,18 @@ type apiResponse struct {
 	AlwaysOn     string `json:"alwaysOn"`
 	AutoAway     string `json:"autoAway"`
 	ReplayJoins  string `json:"replayJoins"`
+
+	// Channels is the answer of /v1/list.
+	Channels []apiChannel `json:"channels"`
+}
+
+// apiChannel is one channel of the /v1/list answer (apiChannelData in
+// irc/api.go at v2.19.3; the fields the provider does not use are left out).
+type apiChannel struct {
+	Name         string `json:"name"`
+	Registered   bool   `json:"registered"`
+	Owner        string `json:"owner"`
+	RegisteredAt string `json:"registeredAt"`
 }
 
 // apiError is an answer with success false. Its message is already scrubbed.
@@ -295,4 +312,27 @@ func (c *apiClient) details(ctx context.Context, name string) (accountDetails, e
 		return accountDetails{}, err
 	}
 	return accountDetails{Name: out.AccountName, RegisteredAt: out.RegisteredAt}, nil
+}
+
+// channelInfo is what /v1/list says about one channel.
+type channelInfo struct {
+	Registered   bool
+	Owner        string
+	RegisteredAt string
+}
+
+// channel looks the channel up in the channel list (POST /v1/list). found is
+// false when the server does not know the channel at all. Names are compared
+// case-insensitively: Ergo's default casemapping is ASCII.
+func (c *apiClient) channel(ctx context.Context, name string) (info channelInfo, found bool, err error) {
+	out, err := c.post(ctx, routeList, struct{}{})
+	if err != nil {
+		return channelInfo{}, false, err
+	}
+	for _, ch := range out.Channels {
+		if strings.EqualFold(ch.Name, name) {
+			return channelInfo{Registered: ch.Registered, Owner: ch.Owner, RegisteredAt: ch.RegisteredAt}, true, nil
+		}
+	}
+	return channelInfo{}, false, nil
 }

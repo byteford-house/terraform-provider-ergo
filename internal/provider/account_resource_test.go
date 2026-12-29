@@ -32,11 +32,14 @@ func TestAccountResourceHasAValidSchema(t *testing.T) {
 		t.Error("the resource must support import")
 	}
 	registered := (&ergoProvider{}).Resources(ctx)
-	if len(registered) != 1 {
-		t.Fatalf("the provider must register exactly ergo_account, got %d resources", len(registered))
+	if len(registered) != 2 {
+		t.Fatalf("the provider must register ergo_account and ergo_channel, got %d resources", len(registered))
 	}
 	if _, ok := registered[0]().(*accountResource); !ok {
-		t.Errorf("the registered resource is %T, want *accountResource", registered[0]())
+		t.Errorf("the first registered resource is %T, want *accountResource", registered[0]())
+	}
+	if _, ok := registered[1]().(*channelResource); !ok {
+		t.Errorf("the second registered resource is %T, want *channelResource", registered[1]())
 	}
 }
 

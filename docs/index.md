@@ -3,13 +3,15 @@
 page_title: "ergo Provider"
 subcategory: ""
 description: |-
-  Manage accounts of an Ergo IRC server through its HTTP API (api.enabled: true in the Ergo config). Needs Ergo v2.19.3 or later.
+  Manage accounts and channels of an Ergo IRC server. Accounts go through the Ergo HTTP API (api.enabled: true in the Ergo config); channels are registered over IRC, which the API cannot do. Needs Ergo v2.19.3 or later.
 ---
 
 # ergo Provider
 
-Manage accounts of an [Ergo](https://ergo.chat) IRC server through its HTTP
-API. Needs **Ergo v2.19.3 or later**.
+Manage accounts and channels of an [Ergo](https://ergo.chat) IRC server.
+Accounts (`ergo_account`) go through its HTTP API; channels (`ergo_channel`)
+are registered over IRC, because the API has no channel route. Needs **Ergo
+v2.19.3 or later**.
 
 ## What the Ergo server needs
 
@@ -28,12 +30,19 @@ The API is plain HTTP unless `api.tls` is set: put TLS in front of it (a
 reverse proxy) when the provider does not run on the same host, and give the
 provider the `https://` URL. The provider also accepts `http://`.
 
+`ergo_channel` also needs a **TLS listener** of the IRC server (6697 in Ergo's
+default config), because it logs in over IRC as the channel founder; its
+`host:port` is the provider's `irc_address`. `ergo_account` does not need it.
+
 ## Example Usage
 
 ```terraform
 provider "ergo" {
   endpoint  = "https://irc.example.com" # or ERGO_ENDPOINT
   api_token = var.ergo_api_token        # or ERGO_API_TOKEN (sensitive)
+
+  # Only for ergo_channel, which registers the channel over IRC (TLS).
+  irc_address = "irc.example.com:6697" # or ERGO_IRC_ADDRESS
 }
 ```
 
@@ -44,6 +53,8 @@ provider "ergo" {
 
 - `api_token` (String, Sensitive) A bearer token from `api.bearer-tokens` of the Ergo config. May also be set with the ERGO_API_TOKEN environment variable.
 - `endpoint` (String) Base URL of the Ergo HTTP API, for example `https://irc.example.com`; the routes are `<endpoint>/v1/...`. May also be set with the ERGO_ENDPOINT environment variable.
+- `irc_address` (String) `host:port` of a TLS listener of the Ergo server, for example `irc.example.com:6697`. Only the `ergo_channel` resource needs it: it logs in over IRC as the channel founder. May also be set with the ERGO_IRC_ADDRESS environment variable.
+- `irc_insecure_skip_verify` (Boolean) Do not check the TLS certificate of the IRC listener. For tests against a throwaway server with a self-signed certificate only; never set it for a real server.
 
 The token is sent as `Authorization: Bearer <token>`. It is never written to
 the state, to logs or to error messages: anything a server echoes back is

@@ -7,8 +7,10 @@ description: |-
 
 # {{.ProviderShortName}} Provider
 
-Manage accounts of an [Ergo](https://ergo.chat) IRC server through its HTTP
-API. Needs **Ergo v2.19.3 or later**.
+Manage accounts and channels of an [Ergo](https://ergo.chat) IRC server.
+Accounts (`ergo_account`) go through its HTTP API; channels (`ergo_channel`)
+are registered over IRC, because the API has no channel route. Needs **Ergo
+v2.19.3 or later**.
 
 ## What the Ergo server needs
 
@@ -26,6 +28,10 @@ api:
 The API is plain HTTP unless `api.tls` is set: put TLS in front of it (a
 reverse proxy) when the provider does not run on the same host, and give the
 provider the `https://` URL. The provider also accepts `http://`.
+
+`ergo_channel` also needs a **TLS listener** of the IRC server (6697 in Ergo's
+default config), because it logs in over IRC as the channel founder; its
+`host:port` is the provider's `irc_address`. `ergo_account` does not need it.
 
 ## Example Usage
 

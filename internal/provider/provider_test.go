@@ -14,6 +14,12 @@ func ptr(s string) *string { return &s }
 
 func configure(t *testing.T, endpoint, token *string) provider.ConfigureResponse {
 	t.Helper()
+	return configureIRC(t, endpoint, token, nil, nil)
+}
+
+// configureIRC is configure with the IRC settings of the provider block.
+func configureIRC(t *testing.T, endpoint, token, ircAddress *string, ircInsecure *bool) provider.ConfigureResponse {
+	t.Helper()
 	ctx := context.Background()
 	p := &ergoProvider{version: "test"}
 	var sresp provider.SchemaResponse
@@ -24,10 +30,15 @@ func configure(t *testing.T, endpoint, token *string) provider.ConfigureResponse
 		}
 		return tftypes.NewValue(tftypes.String, *s)
 	}
+	insecure := tftypes.NewValue(tftypes.Bool, nil)
+	if ircInsecure != nil {
+		insecure = tftypes.NewValue(tftypes.Bool, *ircInsecure)
+	}
 	cfg := tfsdk.Config{
 		Schema: sresp.Schema,
 		Raw: tftypes.NewValue(sresp.Schema.Type().TerraformType(ctx).(tftypes.Object), map[string]tftypes.Value{
 			"endpoint": val(endpoint), "api_token": val(token),
+			"irc_address": val(ircAddress), "irc_insecure_skip_verify": insecure,
 		}),
 	}
 	var resp provider.ConfigureResponse
@@ -164,5 +175,71 @@ func TestConfiguredClientAuthenticates(t *testing.T) {
 	}
 	if f.get("bob") != nil {
 		t.Error("an unauthorized request registered an account")
+	}
+}
+
+func TestConfigureIRCSettings(t *testing.T) {
+	t.Setenv(envEndpoint, "")
+	t.Setenv(envAPIToken, "")
+	t.Setenv(envIRCAddress, "")
+
+	// The address is optional: ergo_account works without it.
+	resp := configure(t, ptr("http://127.0.0.1:8089"), ptr(testToken))
+	if resp.Diagnostics.HasError() {
+		t.Fatal(diagText(resp))
+	}
+	if resp.ResourceData.(*apiClient).irc != nil {
+		t.Error("without irc_address the client must have no IRC settings")
+	}
+
+	// From the attribute, with the TLS check switched off.
+	insecure := true
+	resp = configureIRC(t, ptr("http://127.0.0.1:8089"), ptr(testToken), ptr(" irc.example.com:6697 "), &insecure)
+	if resp.Diagnostics.HasError() {
+		t.Fatal(diagText(resp))
+	}
+	irc := resp.ResourceData.(*apiClient).irc
+	if irc == nil {
+		t.Fatal("irc_address was given but the client has no IRC settings")
+	}
+	eq(t, "address", irc.address, "irc.example.com:6697")
+	eq(t, "insecure_skip_verify", irc.insecureSkipVerify, true)
+
+	// From the environment; the TLS check stays on; the attribute wins.
+	t.Setenv(envIRCAddress, "irc.example.org:6697")
+	resp = configure(t, ptr("http://127.0.0.1:8089"), ptr(testToken))
+	irc = resp.ResourceData.(*apiClient).irc
+	if irc == nil {
+		t.Fatal("ERGO_IRC_ADDRESS was set but the client has no IRC settings")
+	}
+	eq(t, "address from the environment", irc.address, "irc.example.org:6697")
+	eq(t, "insecure_skip_verify by default", irc.insecureSkipVerify, false)
+	resp = configureIRC(t, ptr("http://127.0.0.1:8089"), ptr(testToken), ptr("irc.example.com:6667"), nil)
+	eq(t, "address from the attribute", resp.ResourceData.(*apiClient).irc.address, "irc.example.com:6667")
+}
+
+func TestConfigureRefusesABadIRCAddress(t *testing.T) {
+	t.Setenv(envEndpoint, "")
+	t.Setenv(envAPIToken, "")
+	t.Setenv(envIRCAddress, "")
+	for _, bad := range []string{"irc.example.com", "irc.example.com:0", "ircs://irc.example.com:6697"} {
+		resp := configureIRC(t, ptr("http://127.0.0.1:8089"), ptr(testToken), ptr(bad), nil)
+		if !resp.Diagnostics.HasError() {
+			t.Errorf("irc_address %q must be refused", bad)
+		}
+		if resp.ResourceData != nil {
+			t.Errorf("a failed configuration must not hand out a client (irc_address %q)", bad)
+		}
+	}
+}
+
+func TestProviderSchemaHasTheIRCSettings(t *testing.T) {
+	var sresp provider.SchemaResponse
+	(&ergoProvider{}).Schema(context.Background(), provider.SchemaRequest{}, &sresp)
+	for _, name := range []string{"irc_address", "irc_insecure_skip_verify"} {
+		a, ok := sresp.Schema.Attributes[name]
+		if !ok || !a.IsOptional() {
+			t.Errorf("the provider needs an optional attribute %s", name)
+		}
 	}
 }
