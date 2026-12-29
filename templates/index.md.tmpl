@@ -1,0 +1,39 @@
+---
+page_title: "{{.ProviderShortName}} Provider"
+subcategory: ""
+description: |-
+{{ .Description | plainmarkdown | trimspace | prefixlines "  " }}
+---
+
+# {{.ProviderShortName}} Provider
+
+Manage accounts of an [Ergo](https://ergo.chat) IRC server through its HTTP
+API. Needs **Ergo v2.19.3 or later**.
+
+## What the Ergo server needs
+
+The HTTP API is off by default. Enable it in `ircd.yaml`, with at least one
+bearer token (`ergo gentoken` makes one):
+
+```yaml
+api:
+    enabled: true
+    listener: "127.0.0.1:8089"
+    bearer-tokens:
+        - "<a long random token>"
+```
+
+The API is plain HTTP unless `api.tls` is set: put TLS in front of it (a
+reverse proxy) when the provider does not run on the same host, and give the
+provider the `https://` URL. The provider also accepts `http://`.
+
+## Example Usage
+
+{{tffile "examples/provider/provider.tf"}}
+
+{{ .SchemaMarkdown | trimspace }}
+
+The token is sent as `Authorization: Bearer <token>`. It is never written to
+the state, to logs or to error messages: anything a server echoes back is
+scrubbed first. Keep it in a variable or in `ERGO_API_TOKEN`, not in a `.tf`
+file.

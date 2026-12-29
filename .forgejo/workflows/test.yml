@@ -1,0 +1,192 @@
+name: Tests
+
+# Forgejo Actions version of the Vikunja provider's .github/workflows/test.yml. Same jobs, adapted to
+# the homelab runner (see electronics/iot-os docs/ci-runner.md and infra/tooling's terraform.yml):
+#   * runs-on: self-hosted is the label the forgejo-actions-runner pack registers; the host label
+#     has no Node.js, so no JavaScript action is used: the checkout is plain git with the automatic
+#     token, and Go, Terraform and GoReleaser are downloaded in a step and checked against a pinned
+#     SHA-256 before they are unpacked (each pin is the one the vendor publishes; the Go one is
+#     go.dev/dl, the GoReleaser one is checksums.txt of its release, the Terraform one is the pin
+#     infra/tooling already uses).
+#   * The runner has no Docker daemon (docs/ci-runner.md). The acceptance job therefore checks for
+#     one and, without it, says so loudly and does NOT run `make testacc`: a green acceptance job
+#     without that warning in its log means the acceptance tests ran, with it they did not.
+#   * GitHub is only a push mirror of this repository. Nothing here publishes anything.
+# No `permissions:` block: Forgejo ignores it.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+env:
+  GOTOOLCHAIN: local
+  GO_VERSION: "1.27.5"
+  GO_SHA256: "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
+  TERRAFORM_VERSION: "1.16.6"
+  TERRAFORM_SHA256: "38034b38d03096399a7a1264a14561a8029b2b496fd1f169452656e53968f1b7"
+  GORELEASER_VERSION: "2.20.6"
+  GORELEASER_SHA256: "73322553fcadde34cb79b8f889d97f08065d9eb33d54aa99a14500fd3c3def02"
+
+jobs:
+  build:
+    name: Build, vet and unit tests
+    runs-on: self-hosted
+    timeout-minutes: 15
+    steps:
+      - name: Check out the repository
+        env:
+          TOKEN: ${{ forgejo.token }}
+          SERVER_URL: ${{ forgejo.server_url }}
+          REPOSITORY: ${{ forgejo.repository }}
+          REF: ${{ forgejo.ref }}
+          SHA: ${{ forgejo.sha }}
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git init -q .
+          git remote add origin "${SERVER_URL}/${REPOSITORY}.git"
+          git_fetch() { git -c "http.extraheader=Authorization: Basic ${auth}" fetch -q origin "$1"; }
+          git_fetch "$SHA" || git_fetch "$REF"
+          git checkout -q --detach FETCH_HEAD
+          echo "checked out $(git rev-parse HEAD) (event ref $REF)"
+
+      - name: Install Go
+        run: |
+          set -euo pipefail
+          cd "$(mktemp -d)"
+          tarball="go${GO_VERSION}.linux-amd64.tar.gz"
+          curl -fsSLO "https://go.dev/dl/${tarball}"
+          echo "${GO_SHA256}  ${tarball}" | sha256sum -c -
+          tar -xzf "${tarball}" -C "${RUNNER_TEMP}"
+          echo "${RUNNER_TEMP}/go/bin" >> "$FORGEJO_PATH"
+          "${RUNNER_TEMP}/go/bin/go" version
+
+      - name: Build
+        run: go build ./...
+      - name: Vet
+        run: go vet ./...
+      - name: gofmt
+        run: test -z "$(gofmt -s -l .)" || { gofmt -s -d .; exit 1; }
+      - name: Unit tests
+        run: go test ./...
+
+  acceptance:
+    name: Acceptance tests (throwaway Ergo v2.19.3)
+    needs: build
+    runs-on: self-hosted
+    timeout-minutes: 25
+    steps:
+      - name: Check out the repository
+        env:
+          TOKEN: ${{ forgejo.token }}
+          SERVER_URL: ${{ forgejo.server_url }}
+          REPOSITORY: ${{ forgejo.repository }}
+          REF: ${{ forgejo.ref }}
+          SHA: ${{ forgejo.sha }}
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git init -q .
+          git remote add origin "${SERVER_URL}/${REPOSITORY}.git"
+          git_fetch() { git -c "http.extraheader=Authorization: Basic ${auth}" fetch -q origin "$1"; }
+          git_fetch "$SHA" || git_fetch "$REF"
+          git checkout -q --detach FETCH_HEAD
+
+      - name: Is there a Docker daemon?
+        id: docker
+        run: |
+          if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+            echo "has_docker=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_docker=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::NO DOCKER DAEMON ON THIS RUNNER: make testacc was NOT run. The acceptance tests are NOT VERIFIED by this job."
+          fi
+
+      - name: Install Go and Terraform
+        if: steps.docker.outputs.has_docker == 'true'
+        run: |
+          set -euo pipefail
+          bin="${RUNNER_TEMP}/bin"; mkdir -p "$bin"
+          cd "$(mktemp -d)"
+          tarball="go${GO_VERSION}.linux-amd64.tar.gz"
+          curl -fsSLO "https://go.dev/dl/${tarball}"
+          echo "${GO_SHA256}  ${tarball}" | sha256sum -c -
+          tar -xzf "${tarball}" -C "${RUNNER_TEMP}"
+          zip="terraform_${TERRAFORM_VERSION}_linux_amd64.zip"
+          curl -fsSLO "https://releases.hashicorp.com/terraform/${TERRAFORM_VERSION}/${zip}"
+          echo "${TERRAFORM_SHA256}  ${zip}" | sha256sum -c -
+          unzip -q -o -d "$bin" "$zip" terraform
+          echo "${RUNNER_TEMP}/go/bin" >> "$FORGEJO_PATH"
+          echo "$bin" >> "$FORGEJO_PATH"
+
+      - name: make testacc
+        if: steps.docker.outputs.has_docker == 'true'
+        run: make testacc
+
+      # The runner may be shared, so only look for the containers make testacc
+      # names (tfergo-acc-<pid>), not for every container on the host.
+      - name: No test container is left behind
+        if: always() && steps.docker.outputs.has_docker == 'true'
+        run: test -z "$(docker ps -aq --filter name=tfergo-acc-)" || { docker ps -a --filter name=tfergo-acc-; exit 1; }
+
+  release-dry-run:
+    name: Release dry run (GoReleaser snapshot)
+    runs-on: self-hosted
+    timeout-minutes: 20
+    # Pull requests only: it proves .goreleaser.yml still builds a registry
+    # layout. Nothing is published and nothing is signed (no secrets here).
+    if: github.event_name == 'pull_request'
+    steps:
+      - name: Check out the repository
+        env:
+          TOKEN: ${{ forgejo.token }}
+          SERVER_URL: ${{ forgejo.server_url }}
+          REPOSITORY: ${{ forgejo.repository }}
+          REF: ${{ forgejo.ref }}
+          SHA: ${{ forgejo.sha }}
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git init -q .
+          git remote add origin "${SERVER_URL}/${REPOSITORY}.git"
+          git_fetch() { git -c "http.extraheader=Authorization: Basic ${auth}" fetch -q origin "$1"; }
+          git_fetch "$SHA" || git_fetch "$REF"
+          git checkout -q --detach FETCH_HEAD
+
+      - name: Install Go and GoReleaser
+        run: |
+          set -euo pipefail
+          bin="${RUNNER_TEMP}/bin"; mkdir -p "$bin"
+          cd "$(mktemp -d)"
+          tarball="go${GO_VERSION}.linux-amd64.tar.gz"
+          curl -fsSLO "https://go.dev/dl/${tarball}"
+          echo "${GO_SHA256}  ${tarball}" | sha256sum -c -
+          tar -xzf "${tarball}" -C "${RUNNER_TEMP}"
+          gr="goreleaser_Linux_x86_64.tar.gz"
+          curl -fsSLO "https://github.com/goreleaser/goreleaser/releases/download/v${GORELEASER_VERSION}/${gr}"
+          echo "${GORELEASER_SHA256}  ${gr}" | sha256sum -c -
+          tar -xzf "$gr" -C "$bin" goreleaser
+          echo "${RUNNER_TEMP}/go/bin" >> "$FORGEJO_PATH"
+          echo "$bin" >> "$FORGEJO_PATH"
+          "$bin/goreleaser" --version
+
+      - name: goreleaser check
+        run: goreleaser check
+
+      - name: goreleaser snapshot build
+        run: goreleaser release --snapshot --clean --skip=sign
+
+      - name: Release assets
+        run: |
+          set -euo pipefail
+          ls dist
+          cat dist/terraform-provider-ergo_*_SHA256SUMS
+          # linux x4, freebsd x4, windows x2, darwin x2
+          n=$(ls dist/terraform-provider-ergo_*_*_*.zip | wc -l)
+          echo "zip archives: $n"
+          test "$n" -eq 12
+          test -s dist/terraform-provider-ergo_*_SHA256SUMS
+          # GoReleaser does not copy the manifest into dist/: the release
+          # step uploads it (release.extra_files) and SHA256SUMS lists it.
+          test -s terraform-registry-manifest.json
+          grep -q '_manifest.json$' dist/terraform-provider-ergo_*_SHA256SUMS

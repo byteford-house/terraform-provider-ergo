@@ -1,0 +1,60 @@
+---
+page_title: "{{.Name}} {{.Type}} - {{.ProviderName}}"
+subcategory: ""
+description: |-
+{{ .Description | plainmarkdown | trimspace | prefixlines "  " }}
+---
+
+# {{.Name}} ({{.Type}})
+
+An account of an Ergo IRC server (the NickServ account `NS REGISTER` makes),
+managed through the Ergo HTTP API.
+
+## Requirements and limits
+
+- **Ergo v2.19.3 is the minimum version.** The account routes
+  (`/v1/saregister`, `/v1/ns/passwd`, `/v1/ns/saget`, `/v1/ns/saset`,
+  `/v1/account_details`) are the ones of that release; older versions do not
+  have the `/v1/ns/*` routes.
+- **The password cannot be read back.** Ergo never returns it. It is kept in
+  the Terraform state exactly as planned (the attribute is sensitive, but the
+  state file holds it: protect the state). A password changed outside
+  Terraform is **not detected**; the next apply does not change it either,
+  unless the configured password changes.
+- **Destroying the resource does not delete the account on the server.** Ergo
+  v2.19.3 has no unregister route in its HTTP API, so `terraform destroy` (or
+  removing the resource from the configuration) only removes the account from
+  the state and prints a warning that names the account. To delete the account
+  use `NS UNREGISTER` over IRC (as the account itself or as an operator), or,
+  on a newer Ergo that has it, the API route `/v1/ns/suspend/add`. Until then
+  the account keeps its last password and settings, and registering the same
+  name again fails with `ACCOUNT_EXISTS`:
+  import it instead.
+- **An account that already exists is not taken over.** Creating it fails
+  with an error that tells you to run `terraform import`.
+
+## Example Usage
+
+{{tffile "examples/resources/ergo_account/resource.tf"}}
+
+{{ .SchemaMarkdown | trimspace }}
+
+## Behaviour
+
+- Create: `POST /v1/saregister`, then `POST /v1/ns/saset` when any setting is
+  not at its default.
+- Read: `POST /v1/account_details` and `POST /v1/ns/saget`. An account that is
+  gone (or unverified or suspended; Ergo answers `success: false` for all of
+  them) is removed from the state, so the next plan creates it again.
+- Update: `POST /v1/ns/passwd` when `password` changes, `POST /v1/ns/saset`
+  when a setting changes. Changing `name` replaces the resource: a new account
+  is registered and the old one stays on the server.
+- The settings use the vocabulary of `/v1/ns/saget`: `default`, `on` or `off`
+  for `always_on` and `auto_away`; `commands-only` or `on` for `replay_joins`.
+
+## Import
+
+Import by account name. The state then has no password: the next apply sets
+the one in the configuration.
+
+{{ codefile "shell" "examples/resources/ergo_account/import.sh" }}
