@@ -59,6 +59,11 @@ import (
 //	AUTHENTICATE / 903 / 904     handled inside ircevent (irc_sasl.go).
 //	PING <token>                 answered with PONG <token>; used to wait until
 //	                             the registration traffic has been read.
+//	login dropped by the server  ircevent only says "Disconnected by server". The
+//	                             last ERROR, FAIL, 4xx/5xx numeric and server
+//	                             NOTICE lines seen while logging in (loginLog) are
+//	                             appended to that error, scrubbed, as "The server
+//	                             said: ...".
 
 const (
 	// ircCommandTimeout is how long one command may take to be answered.
@@ -117,9 +122,73 @@ func (w tfLogWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// loginLinesKept is how many lines of the login loginLog keeps.
+const loginLinesKept = 5
+
+// loginLog remembers the last lines the server sent while the login ran that
+// say why it may fail: ERROR, FAIL, error numerics and the server's own
+// NOTICEs. ircevent only reports "Disconnected by server" when the server
+// closes the connection, so without this the reason is lost. The library calls
+// observe from its read goroutine; connectError reads from another.
+type loginLog struct {
+	mu      sync.Mutex
+	lines   []string // oldest first, at most loginLinesKept
+	stopped bool     // the login is over: later lines are not the reason of a failure
+}
+
+func (l *loginLog) observe(m ircmsg.Message) {
+	line, ok := loginLine(m)
+	if !ok {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.stopped {
+		return
+	}
+	l.lines = append(l.lines, line)
+	if len(l.lines) > loginLinesKept {
+		l.lines = l.lines[len(l.lines)-loginLinesKept:]
+	}
+}
+
+func (l *loginLog) stop() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.stopped = true
+}
+
+// said is what the server said, scrubbed, as "ERROR :text / 465 :text"; empty
+// when it said nothing that matters.
+func (l *loginLog) said(secrets []string) string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	lines := make([]string, 0, len(l.lines))
+	for _, line := range l.lines {
+		// Control characters go first: a password with one inside must still be found.
+		lines = append(lines, scrub(plainText(line), secrets...))
+	}
+	return strings.Join(lines, " / ")
+}
+
+// loginLine is the line to remember for m, "COMMAND :text", if it is one.
+func loginLine(m ircmsg.Message) (string, bool) {
+	switch {
+	case m.Command == "ERROR" || m.Command == "FAIL":
+		return m.Command + " :" + strings.Join(m.Params, " "), true
+	case isErrorNumeric(m.Command):
+		return m.Command + " :" + numericText(m), true
+	case m.Command == "NOTICE" && !strings.Contains(m.Source, "!") && len(m.Params) > 0:
+		// A NOTICE from the server itself (no nick!user@host source), e.g. a throttle message.
+		return m.Command + " :" + m.Params[len(m.Params)-1], true
+	}
+	return "", false
+}
+
 // ircSession is one logged-in connection. It is used by one goroutine.
 type ircSession struct {
 	conn     *ircevent.Connection
+	login    *loginLog
 	raw      net.Conn
 	msgs     chan ircmsg.Message
 	lost     chan struct{}
@@ -133,6 +202,7 @@ type ircSession struct {
 // error text.
 func dialIRC(ctx context.Context, cfg *ircConfig, account, password string) (*ircSession, error) {
 	s := &ircSession{
+		login:   &loginLog{},
 		msgs:    make(chan ircmsg.Message, ircQueueSize),
 		lost:    make(chan struct{}),
 		timeout: cfg.commandTimeout(),
@@ -165,10 +235,19 @@ func dialIRC(ctx context.Context, cfg *ircConfig, account, password string) (*ir
 	}
 	s.conn = conn
 	tflog.Debug(ctx, "connecting to the Ergo IRC server", map[string]any{"address": cfg.address, "account": account})
+	// Before Connect: when the server drops the login, Connect returns only
+	// ServerDisconnected, and the library has run its raw callbacks for every
+	// line it read before it noticed the hang-up.
+	s.conn.AddRawCallback(func(_ string, m ircmsg.Message, err error) {
+		if err == nil {
+			s.login.observe(m)
+		}
+	})
 	if err := s.conn.Connect(); err != nil {
 		s.closeSocket()
 		return nil, s.connectError(cfg, account, err)
 	}
+	s.login.stop()
 	s.conn.AddRawCallback(func(_ string, m ircmsg.Message, err error) {
 		if err != nil {
 			return
@@ -201,7 +280,11 @@ func (s *ircSession) connectError(cfg *ircConfig, account string, err error) err
 	case strings.Contains(msg, "x509:"):
 		hint = " The server's certificate is not trusted; for a self-signed certificate (tests only) set irc_insecure_skip_verify."
 	}
-	return fmt.Errorf("logging in to the Ergo IRC server %s as %q failed: %s.%s", cfg.address, account, msg, hint)
+	said := ""
+	if text := s.login.said(s.secrets); text != "" {
+		said = " The server said: " + text
+	}
+	return fmt.Errorf("logging in to the Ergo IRC server %s as %q failed: %s.%s%s", cfg.address, account, msg, hint, said)
 }
 
 func (s *ircSession) closeSocket() {
@@ -288,14 +371,23 @@ func serverError(m ircmsg.Message) error {
 	switch {
 	case m.Command == "ERROR" || m.Command == "FAIL":
 		return fmt.Errorf("the server reported: %s %s", m.Command, plainText(strings.Join(m.Params, " ")))
-	case len(m.Command) == 3 && (m.Command[0] == '4' || m.Command[0] == '5'):
-		text := ""
-		if len(m.Params) > 1 {
-			text = strings.Join(m.Params[1:], " ")
-		}
-		return fmt.Errorf("the server answered %s: %s", m.Command, plainText(text))
+	case isErrorNumeric(m.Command):
+		return fmt.Errorf("the server answered %s: %s", m.Command, plainText(numericText(m)))
 	}
 	return nil
+}
+
+// isErrorNumeric reports whether the command is a 4xx or 5xx numeric.
+func isErrorNumeric(command string) bool {
+	return len(command) == 3 && (command[0] == '4' || command[0] == '5')
+}
+
+// numericText is the text of a numeric: the parameters after the target nick.
+func numericText(m ircmsg.Message) string {
+	if len(m.Params) > 1 {
+		return strings.Join(m.Params[1:], " ")
+	}
+	return ""
 }
 
 // plainText drops IRC formatting codes and other control characters.
