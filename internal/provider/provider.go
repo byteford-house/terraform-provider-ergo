@@ -16,8 +16,9 @@ import (
 )
 
 const (
-	envEndpoint = "ERGO_ENDPOINT"
-	envAPIToken = "ERGO_API_TOKEN"
+	envEndpoint   = "ERGO_ENDPOINT"
+	envAPIToken   = "ERGO_API_TOKEN"
+	envIRCAddress = "ERGO_IRC_ADDRESS"
 )
 
 var _ provider.Provider = &ergoProvider{}
@@ -29,8 +30,10 @@ type ergoProvider struct {
 }
 
 type providerModel struct {
-	Endpoint types.String `tfsdk:"endpoint"`
-	APIToken types.String `tfsdk:"api_token"`
+	Endpoint    types.String `tfsdk:"endpoint"`
+	APIToken    types.String `tfsdk:"api_token"`
+	IRCAddress  types.String `tfsdk:"irc_address"`
+	IRCInsecure types.Bool   `tfsdk:"irc_insecure_skip_verify"`
 }
 
 // New returns a provider factory for the given build version.
@@ -47,7 +50,7 @@ func (p *ergoProvider) Metadata(_ context.Context, _ provider.MetadataRequest, r
 
 func (p *ergoProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *provider.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "Manage accounts of an Ergo IRC server through its HTTP API (`api.enabled: true` in the Ergo config). Needs Ergo v2.19.3 or later.",
+		Description: "Manage accounts and channels of an Ergo IRC server. Accounts go through the Ergo HTTP API (`api.enabled: true` in the Ergo config); channels are registered over IRC, which the API cannot do. Needs Ergo v2.19.3 or later.",
 		Attributes: map[string]schema.Attribute{
 			"endpoint": schema.StringAttribute{
 				Description: "Base URL of the Ergo HTTP API, for example `https://irc.example.com`; the routes are `<endpoint>/v1/...`. May also be set with the " + envEndpoint + " environment variable.",
@@ -57,6 +60,14 @@ func (p *ergoProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp 
 				Description: "A bearer token from `api.bearer-tokens` of the Ergo config. May also be set with the " + envAPIToken + " environment variable.",
 				Optional:    true,
 				Sensitive:   true,
+			},
+			"irc_address": schema.StringAttribute{
+				Description: "`host:port` of a TLS listener of the Ergo server, for example `irc.example.com:6697`. Only the `ergo_channel` resource needs it: it logs in over IRC as the channel founder. May also be set with the " + envIRCAddress + " environment variable.",
+				Optional:    true,
+			},
+			"irc_insecure_skip_verify": schema.BoolAttribute{
+				Description: "Do not check the TLS certificate of the IRC listener. For tests against a throwaway server with a self-signed certificate only; never set it for a real server.",
+				Optional:    true,
 			},
 		},
 	}
@@ -91,8 +102,36 @@ func (p *ergoProvider) Configure(ctx context.Context, req provider.ConfigureRequ
 	// Only non-secret values are logged.
 	tflog.Debug(ctx, "configured the Ergo API client", map[string]any{"endpoint": base})
 	c := newAPIClient(httpClient, base, token)
+	c.irc = p.ircSettings(resp, cfg)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	resp.DataSourceData = c
 	resp.ResourceData = c
+}
+
+// ircSettings reads irc_address and irc_insecure_skip_verify. The address is
+// optional (ergo_account does not need it): without it the result is nil and
+// ergo_channel says what is missing when it is used.
+func (p *ergoProvider) ircSettings(resp *provider.ConfigureResponse, cfg providerModel) *ircConfig {
+	if cfg.IRCAddress.IsUnknown() || cfg.IRCInsecure.IsUnknown() {
+		resp.Diagnostics.AddError("Unknown Ergo IRC setting",
+			"irc_address and irc_insecure_skip_verify are not known until apply, so the provider cannot connect. Set them to static values or use the "+envIRCAddress+" environment variable.")
+		return nil
+	}
+	address := cfg.IRCAddress.ValueString()
+	if cfg.IRCAddress.IsNull() {
+		address = os.Getenv(envIRCAddress)
+	}
+	if strings.TrimSpace(address) == "" {
+		return nil
+	}
+	address, err := ircAddress(address)
+	if err != nil {
+		resp.Diagnostics.AddAttributeError(path.Root("irc_address"), "Invalid Ergo IRC address", err.Error())
+		return nil
+	}
+	return &ircConfig{address: address, insecureSkipVerify: cfg.IRCInsecure.ValueBool()}
 }
 
 // setting returns the configured value or the environment fallback and adds
@@ -116,7 +155,7 @@ func (p *ergoProvider) setting(resp *provider.ConfigureResponse, name string, v 
 }
 
 func (p *ergoProvider) Resources(context.Context) []func() resource.Resource {
-	return []func() resource.Resource{NewAccountResource}
+	return []func() resource.Resource{NewAccountResource, NewChannelResource}
 }
 
 func (p *ergoProvider) DataSources(context.Context) []func() datasource.DataSource {

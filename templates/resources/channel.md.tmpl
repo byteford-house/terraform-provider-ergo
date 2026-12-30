@@ -1,0 +1,101 @@
+---
+page_title: "{{.Name}} {{.Type}} - {{.ProviderName}}"
+subcategory: ""
+description: |-
+{{ .Description | plainmarkdown | trimspace | prefixlines "  " }}
+---
+
+# {{.Name}} ({{.Type}})
+
+A registered channel of an Ergo IRC server (the registration `CS REGISTER`
+makes), with its persistent channel modes and the persistent modes of
+accounts in it (`CS AMODE`).
+
+The Ergo HTTP API has no channel route, so this resource speaks IRC: it logs
+in over TLS with SASL PLAIN as the founder account, joins the channel and sends
+the ChanServ commands. The provider needs `irc_address` for that.
+
+## Requirements and limits
+
+- **Ergo v2.19.3 is the minimum version.** ChanServ's answers are matched by
+  their English text (`irc/chanserv.go` of that release), so the server must
+  run with its default language (`languages.default: en`).
+- **A TLS listener.** `irc_address` is `host:port` of a listener with TLS
+  (6697 in Ergo's default config). A self-signed certificate is accepted only
+  with `irc_insecure_skip_verify = true`, which is for tests.
+- **The founder account must exist** (for example as an `ergo_account`) and
+  must be able to log in with `founder_password`. It becomes the channel's
+  owner (`q`, the founder mode). An account can register at most
+  `channels.registration.max-channels-per-account` channels (15 by default);
+  registration can be switched off in the server config
+  (`channels.registration.enabled`).
+- **`founder_password` is used to log in and for nothing else**, and only over
+  the TLS connection. It is kept in the Terraform state exactly as configured
+  (the attribute is sensitive, but the state file holds it: protect the state).
+  It is not written to logs or error messages; anything a server echoes back is
+  scrubbed first. A password changed on the server is noticed when the next
+  login fails.
+- **An already registered channel is not taken over.** Creating it fails with
+  an error that tells you to run `terraform import`.
+- Every IRC command has 10 seconds to be answered.
+
+## What Ergo keeps
+
+Ergo stores registered channels in its database (`datastore.path`, `ircd.db`),
+so they survive a restart of the server as long as that file does (in the
+homelab deployment it is on the CSI volume).
+
+- **Kept** for a registered channel: the registration (founder, time), the
+  channel modes that were set on it (`modes`), and the per-account modes
+  (`account_modes`, which the server applies again whenever the account joins).
+  The topic, the key, bans, exceptions and invite lists are kept too, but this
+  resource does not manage them.
+- **Not kept:** who is in the channel, and the operator or voice status a
+  person was given with `MODE` (only `account_modes` grants come back). A
+  channel that is not registered is gone as soon as its last member leaves,
+  with all its modes.
+
+## Example Usage
+
+{{tffile "examples/resources/ergo_channel/resource.tf"}}
+
+{{ .SchemaMarkdown | trimspace }}
+
+## Behaviour
+
+- Create: `POST /v1/list` (an existing registration is an error), then log in
+  as the founder, `JOIN`, `CS REGISTER`, `MODE` for `modes`, `CS AMODE` for each
+  entry of `account_modes`, `QUIT`.
+- Read: `POST /v1/list` (`registered`, `owner`, `registeredAt`). A channel
+  that is not registered any more, or is registered to another account, is
+  removed from the state, so the next plan creates it again. When `modes` or
+  `account_modes` is in the state and the state has the password, the server is
+  asked over IRC too (`MODE <channel>`, `CS AMODE <channel>`), so a change made
+  outside Terraform shows up as a difference.
+- Update: only the differences between the configuration and what the server
+  has now are sent (`MODE +m-C`, `CS AMODE <channel> +o <account>`). A new
+  `founder_password` alone changes the state only. Changing `name` or `founder`
+  replaces the resource.
+- Delete: `CS UNREGISTER <channel>` as the founder. Ergo asks for a
+  confirmation code first; the provider sends the one the server names. The
+  channel and everything stored for it are gone afterwards.
+- `modes` is the exact set of the managed modes (the ones without an argument)
+  the channel keeps: a mode the server has and the value lacks is removed. A new
+  channel starts with the server's `channels.default-modes` (`+ntC` by
+  default), so `modes = "+nt"` also removes `C`. The letters must be in
+  ascending order (`+nt`, not `+tn`): that is how they are read back.
+- `account_modes` is the exact set of persistent modes by account: an account
+  that has one on the server and is not in the map loses it. An account has one
+  mode at most; a new mode replaces the old one. The founder keeps the founder
+  mode `q` unless it is in the map; taking it out of the map gives `q` back.
+- Not set means not managed: `modes` and `account_modes` are then neither
+  changed nor read.
+
+## Import
+
+Import by channel name. The state then has no `founder_password`, `modes` or
+`account_modes`: put `founder` and `founder_password` in the configuration; the
+next apply logs in, compares with the server and sets what the configuration
+says.
+
+{{ codefile "shell" "examples/resources/ergo_channel/import.sh" }}

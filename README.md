@@ -5,10 +5,9 @@ Terraform provider for the [Ergo](https://ergo.chat) IRC server, built on
 It talks to Ergo's HTTP API (`/v1/...`), the same stack as
 [terraform-provider-vikunja](https://github.com/byteford-house/terraform-provider-vikunja).
 
-Status: early. One resource, `ergo_account` (docs in `docs/resources/`,
-examples in `examples/`). Channel registration (`ergo_channel`) is not part of
-this provider yet. There is no release yet and it is not yet published to the
-Terraform Registry; see [Releases](#releases).
+Status: early. Two resources, `ergo_account` and `ergo_channel` (docs in
+`docs/resources/`, examples in `examples/`). There is no release yet and it is
+not yet published to the Terraform Registry; see [Releases](#releases).
 
 Forgejo (`software-dev/terraform-provider-ergo`) is the home of the code;
 github.com/byteford-house/terraform-provider-ergo is a push mirror of it, which
@@ -51,6 +50,11 @@ provider "ergo" {
   error text built from a server answer is scrubbed of the token and of the
   passphrase of the request first, so a server that echoes them back leaks
   nothing (unit test `TestSecretsReachNeitherLogsNorErrors`).
+- `irc_address`: `host:port` of a TLS listener of the Ergo server (or
+  `ERGO_IRC_ADDRESS`). Only `ergo_channel` needs it; without it `ergo_account`
+  works as before and `ergo_channel` says what to set.
+- `irc_insecure_skip_verify`: do not check the listener's certificate. For the
+  acceptance tests (self-signed certificate) only.
 
 ## `ergo_account`
 
@@ -96,6 +100,54 @@ Things to know (also on the resource's docs page):
 - `account_details` answers `success: false` with no error code for an account
   that does not exist, is unverified or is suspended; `ergo_account` treats all
   three as "gone" and plans to create it again.
+
+## `ergo_channel`
+
+```hcl
+resource "ergo_channel" "iot" {
+  name             = "#iot"
+  founder          = ergo_account.bot_hermes.name
+  founder_password = ergo_account.bot_hermes.password
+
+  modes = "+nt"
+  account_modes = {
+    bot-hermes = "o"
+    cores3     = "v"
+  }
+}
+```
+
+The HTTP API has no channel route, so the resource speaks IRC
+(`github.com/ergochat/irc-go/ircevent`): TLS, SASL PLAIN as the founder,
+`JOIN`, `CS REGISTER`, `MODE`, `CS AMODE`, `QUIT`; 10 seconds per command.
+`internal/provider/irc.go` lists every numeric and notice it waits for with the
+place in the Ergo source it comes from.
+
+| Argument           | What                                                                                   |
+| ------------------ | -------------------------------------------------------------------------------------- |
+| `name`             | Channel name, starting with `#`. Required. Changing it replaces the resource.          |
+| `founder`          | Account that registers and owns the channel. Required. Changing it replaces it.        |
+| `founder_password` | Its password, used to log in only. Required, sensitive, kept in the state.             |
+| `modes`            | Persistent channel modes, `+` and letters in ascending order (`+nt`). Optional.        |
+| `account_modes`    | Map account to `a`, `o`, `h` or `v` (`CS AMODE`). Optional.                            |
+| `registered_at`    | Computed: when the channel was registered.                                             |
+
+Things to know (also on the resource's docs page):
+
+- **Registration lasts** as long as Ergo's `ircd.db` does (it is on a CSI volume
+  in the homelab). Who is in the channel, and operator or voice status given
+  with `MODE`, is not kept; `account_modes` is.
+- `modes` and `account_modes` are exact sets when set (a mode the server has and
+  the configuration lacks is removed) and not managed when unset. A new channel
+  starts with the server's `+ntC`, so `+nt` also removes `C`.
+- **Delete** is `CS UNREGISTER`, which Ergo makes a two-step command: the
+  provider sends the confirmation code the server names.
+- **Creating a registered channel fails** with a hint to `terraform import
+  ergo_channel.<name> '#channel'`. After an import put `founder` and
+  `founder_password` in the configuration; the next apply logs in and sets the
+  rest.
+- ChanServ's answers are matched by their English text (`irc/chanserv.go` at
+  v2.19.3).
 
 ## Releases
 
@@ -147,6 +199,16 @@ and a Terraform CLI.
 
 Test values (the unit-test token and passphrases) are fixtures in `*_test.go`;
 `testdata/ircd.yaml` holds only the placeholder `@API_TOKEN@`.
+
+`ergo_channel` is tested the same way, with `fakeIRC` (`fake_irc_test.go`) next
+to `fakeErgo`: an in-process TLS IRC server that answers SASL, `JOIN`, `MODE`
+and the ChanServ commands with the texts of `irc/chanserv.go`, and records what
+the client sent. The tests assert that the first apply sends one `CS REGISTER`
+and the `MODE` and `CS AMODE` lines, that the second apply sends nothing but the
+login, `JOIN`, the two reads and `QUIT`, and that the founder's password is in
+no log line or error text. The acceptance tests (`channel_acc_test.go`) use the
+same container with its TLS port (6697) published on 127.0.0.1 and
+`ERGO_IRC_ADDRESS` set by `make testacc`.
 
 ## CI
 

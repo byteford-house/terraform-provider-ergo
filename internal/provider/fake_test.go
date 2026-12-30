@@ -49,6 +49,7 @@ type fakeErgo struct {
 	requests  []string
 	hostile   bool
 	failRoute string
+	channels  func() []map[string]any
 	srv       *httptest.Server
 }
 
@@ -205,6 +206,13 @@ func (f *fakeErgo) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		reply(map[string]any{"success": true, "accountName": acct.name, "email": acct.email, "registeredAt": acct.registeredAt})
+	case routeList:
+		// The channel list of the IRC fake, when a test has one.
+		channels := []map[string]any{}
+		if f.channels != nil {
+			channels = f.channels()
+		}
+		reply(map[string]any{"success": true, "channels": channels})
 	default:
 		http.NotFound(w, r)
 	}
@@ -233,7 +241,12 @@ type harness struct {
 
 func newHarness(t *testing.T, ctx context.Context, c *apiClient) *harness {
 	t.Helper()
-	r := NewAccountResource()
+	return newHarnessFor(t, ctx, NewAccountResource(), c)
+}
+
+// newHarnessFor is newHarness for any resource of the provider.
+func newHarnessFor(t *testing.T, ctx context.Context, r resource.Resource, c *apiClient) *harness {
+	t.Helper()
 	var sresp resource.SchemaResponse
 	r.Schema(ctx, resource.SchemaRequest{}, &sresp)
 	var cresp resource.ConfigureResponse
