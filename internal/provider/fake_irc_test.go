@@ -39,6 +39,8 @@ type fakeIRC struct {
 	conns    int
 	mute     map[string]bool // ChanServ subcommands that get no answer
 	hostile  bool            // a failed login is answered with the password the client sent
+	hangsUp  bool            // the login is cut short: the hangup lines are sent, then the connection is closed
+	hangup   []string        // what the server says before hanging up; "{password}" is the one the client sent
 }
 
 type fakeChannel struct {
@@ -57,6 +59,7 @@ type fakeIRCConn struct {
 	c       net.Conn
 	nick    string
 	account string
+	pass    string // what the client sent in SASL, for the lines that echo it
 }
 
 // fakeConfirmCode is the code the fake asks for in CS UNREGISTER.
@@ -161,6 +164,19 @@ func (f *fakeIRC) makeHostile() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.hostile = true
+}
+
+// hangUpDuringLogin makes the fake hang up in the middle of the login, as a server
+// does that throttles or bans a client: once SASL has succeeded, at the end of
+// the capability negotiation, it sends the lines (raw IRC lines, without the
+// line ending; "{password}" is replaced by the password the client sent) and
+// closes the connection instead of sending the welcome. No lines is a silent
+// hang-up.
+func (f *fakeIRC) hangUpDuringLogin(lines ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.hangsUp = true
+	f.hangup = lines
 }
 
 func newFakeChannel(name string) *fakeChannel {
@@ -298,6 +314,12 @@ func (fc *fakeIRCConn) handle(msg ircmsg.Message) (quit bool) {
 		case "REQ":
 			fc.write(":fake.test CAP * ACK :%s", msg.Params[len(msg.Params)-1])
 		case "END":
+			if f.hangsUp {
+				for _, line := range f.hangup {
+					fc.write("%s", strings.ReplaceAll(line, "{password}", fc.pass))
+				}
+				return true
+			}
 			fc.write(":fake.test 001 %s :Welcome to the fake network", fc.nick)
 			fc.write(":fake.test 005 %s CHANTYPES=# :are supported by this server", fc.nick)
 			fc.write(":fake.test 376 %s :End of /MOTD command", fc.nick)
@@ -343,6 +365,7 @@ func (fc *fakeIRCConn) authenticate(params []string) {
 		return
 	}
 	fc.account = strings.ToLower(parts[1])
+	fc.pass = parts[2]
 	fc.write(":fake.test 900 %s %s!terraform@fake %s :You are now logged in as %s", fc.nick, fc.nick, fc.account, fc.account)
 	fc.write(":fake.test 903 %s :SASL authentication successful", fc.nick)
 }

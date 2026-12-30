@@ -148,6 +148,11 @@ Things to know (also on the resource's docs page):
   rest.
 - ChanServ's answers are matched by their English text (`irc/chanserv.go` at
   v2.19.3).
+- **A login the server drops** (`... failed: Disconnected by server.`) now ends
+  with `The server said: ...`: the last few `ERROR`, `FAIL`, 4xx/5xx numeric and
+  server `NOTICE` lines it sent before hanging up, with control characters
+  removed and the founder's password redacted. Without such a line the message
+  is unchanged.
 
 ## Releases
 
